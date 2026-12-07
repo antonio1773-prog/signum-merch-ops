@@ -295,6 +295,13 @@ let remoteSaveTimer = null;
 let remoteUpdatedAt = "";
 let remoteWritePending = false;
 let remotePollTimer = null;
+let remoteSession = null;
+let remotePullInFlight = false;
+let lastRemoteCheck = 0;
+const remoteRefreshMs = 60000;
+let cloudGateReady = false;
+let remoteSaveInFlight = false;
+let remoteRevision = 0;
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
@@ -464,110 +471,167 @@ function normalizeState(rawState) {
 
 function saveState() {
   localStorage.setItem(storeKey, JSON.stringify(state));
-  remoteWritePending = true;
+  remoteWritePending = Boolean(remoteSession);
+  remoteRevision += 1;
   queueRemoteSave();
   channel?.postMessage({ type: "state-change" });
   render();
 }
 
 function queueRemoteSave() {
-  if (!supabaseClient) return;
+  if (!remoteSession) return;
   window.clearTimeout(remoteSaveTimer);
   remoteSaveTimer = window.setTimeout(saveRemoteState, 220);
 }
 
 async function saveRemoteState() {
-  if (!supabaseClient) return;
+  const session = remoteSession;
+  if (!session || !cloudGateReady || !remoteWritePending || remoteSaveInFlight) return;
+  remoteSaveInFlight = true;
+  const revision = remoteRevision;
+  const snapshot = structuredClone(state);
   try {
     const updatedAt = new Date().toISOString();
-    const { error } = await supabaseClient.from("app_state").upsert({
-      id: remoteStateId,
-      data: state,
-      updated_at: updatedAt
-    });
+    const { data, error } = await supabaseClient.from("app_state")
+      .update({ data: snapshot, updated_at: updatedAt })
+      .eq("id", remoteStateId).eq("updated_at", remoteUpdatedAt)
+      .select("updated_at").maybeSingle();
     if (error) throw error;
-    remoteUpdatedAt = updatedAt;
-    remoteWritePending = false;
+    if (!data) throw new Error("El estado remoto cambió antes de guardar.");
+    if (session.user.id !== remoteSession?.user.id) return;
+    remoteUpdatedAt = data.updated_at;
+    remoteWritePending = revision !== remoteRevision;
     remoteReady = true;
     renderSyncStatus();
+    if (remoteWritePending) queueRemoteSave();
   } catch {
-    remoteWritePending = false;
     remoteReady = false;
-    renderSyncStatus("No se pudo guardar en la nube.");
+    try { localStorage.setItem(storeKey + "-unsynced-recovery", JSON.stringify(state)); } catch {}
+    renderSyncStatus("No se guardó en la nube. Los cambios siguen en este dispositivo.");
+  } finally {
+    remoteSaveInFlight = false;
+  }
+}
+
+function syncCloudGate() {
+  const locked = !remoteSession || !cloudGateReady;
+  $("#cloudLoginScreen").classList.toggle("is-hidden", !locked);
+  for (const selector of ["#loginScreen", "#appShell"]) {
+    if (locked) $(selector).classList.add("is-hidden");
   }
 }
 
 async function initializeRemoteState() {
   renderSyncStatus();
-  if (!supabaseClient) return;
-  startRemotePolling();
-  try {
-    const { data, error } = await supabaseClient.from("app_state").select("data,updated_at").eq("id", remoteStateId).maybeSingle();
-    if (error) throw error;
-    if (data?.data) {
-      const needsCatalogMigration = data.data.catalogVersion !== catalogVersion;
-      state = normalizeState(data.data);
-      remoteUpdatedAt = data.updated_at || "";
-      localStorage.setItem(storeKey, JSON.stringify(state));
-      if (needsCatalogMigration) {
-        remoteWritePending = true;
-        await saveRemoteState();
-      }
-    } else {
-      const { error: insertError } = await supabaseClient.from("app_state").insert({ id: remoteStateId, data: state });
-      if (insertError) throw insertError;
-    }
-    remoteReady = true;
-    renderSyncStatus();
-    render();
-    subscribeRemoteState();
-  } catch {
-    remoteReady = false;
-    renderSyncStatus("Configura Supabase para activar varios dispositivos.");
+  if (!supabaseSettings.url) return;
+  syncCloudGate();
+  if (!supabaseClient) {
+    $("#cloudLoginError").textContent = "No se pudo cargar el acceso seguro. Recargá la página.";
+    return;
   }
+  $("#cloudLoginForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const msg = $("#cloudLoginError");
+    if (form.dataset.sending) return;
+    form.dataset.sending = "1";
+    try {
+      const redirect = new URL(window.location.pathname, window.location.origin).href;
+      const { error } = await supabaseClient.auth.signInWithOtp({
+        email: form.elements.email.value.trim(),
+        options: { shouldCreateUser: false, emailRedirectTo: redirect }
+      });
+      msg.textContent = error
+        ? "No se pudo enviar el acceso. Verificá el correo habilitado o intentá más tarde."
+        : "Revisá tu correo y abrí el enlace en este dispositivo.";
+    } finally {
+      delete form.dataset.sending;
+    }
+  });
+  $("#cloudLogoutButton").addEventListener("click", () => {
+    if (remoteWritePending) {
+      renderSyncStatus("Hay cambios pendientes. Esperá a que se guarden antes de salir.");
+      return;
+    }
+    void supabaseClient.auth.signOut();
+  });
+  supabaseClient.auth.onAuthStateChange((event, session) => {
+    if (!["INITIAL_SESSION", "SIGNED_IN", "SIGNED_OUT", "TOKEN_REFRESHED"].includes(event)) return;
+    if (session && remoteSession?.user.id === session.user.id) {
+      remoteSession = session;
+      return;
+    }
+    remoteSession = session;
+    cloudGateReady = false;
+    window.clearTimeout(remoteSaveTimer);
+    window.clearInterval(remotePollTimer);
+    remotePollTimer = null;
+    remoteUpdatedAt = "";
+    lastRemoteCheck = 0;
+    if (!session) {
+      remoteReady = false;
+      remoteWritePending = false;
+      if (event === "SIGNED_OUT") {
+        sessionStorage.removeItem("signum-active-user");
+        activeUserId = "";
+        localStorage.removeItem(storeKey);
+        localStorage.removeItem(storeKey + "-unsynced-recovery");
+        state = normalizeState(structuredClone(seedState));
+      }
+    }
+    syncCloudGate();
+    if (session) window.setTimeout(startAuthenticatedSync, 0);
+  });
+  window.addEventListener("focus", () => { void pullRemoteState(); });
+  document.addEventListener("visibilitychange", () => { void pullRemoteState(); });
 }
 
-function startRemotePolling() {
-  if (!supabaseClient || remotePollTimer) return;
-  remotePollTimer = window.setInterval(pullRemoteState, 4000);
+async function startAuthenticatedSync() {
+  const session = remoteSession;
+  if (!session) return;
+  const ok = await pullRemoteState(true);
+  if (session.user.id !== remoteSession?.user.id) return;
+  if (!ok) {
+    $("#cloudLoginError").textContent = "La cuenta no tiene acceso a los datos o la nube no respondió. Recargá la página para reintentar.";
+    return;
+  }
+  cloudGateReady = true;
+  syncCloudGate();
+  render();
+  remotePollTimer = window.setInterval(() => { void pullRemoteState(); }, remoteRefreshMs);
 }
 
-async function pullRemoteState() {
-  if (!supabaseClient || remoteWritePending) return;
+async function pullRemoteState(initial = false) {
+  const session = remoteSession;
+  if (!session || remotePullInFlight || remoteWritePending) return false;
+  if (!initial && (!cloudGateReady || document.visibilityState !== "visible" || Date.now() - lastRemoteCheck < remoteRefreshMs)) return false;
+  remotePullInFlight = true;
+  lastRemoteCheck = Date.now();
   try {
+    if (!initial && remoteUpdatedAt) {
+      const { data: meta, error } = await supabaseClient.from("app_state").select("updated_at").eq("id", remoteStateId).maybeSingle();
+      if (error) throw error;
+      if (!meta) throw new Error("No se encontró el estado remoto.");
+      if (meta.updated_at === remoteUpdatedAt) return true;
+    }
     const { data, error } = await supabaseClient.from("app_state").select("data,updated_at").eq("id", remoteStateId).maybeSingle();
     if (error) throw error;
-    if (!data?.data || !data.updated_at || data.updated_at === remoteUpdatedAt) return;
-    remoteUpdatedAt = data.updated_at;
+    if (!data?.data) throw new Error("No se encontró el estado remoto.");
+    if (session.user.id !== remoteSession?.user.id || remoteWritePending) return false;
+    remoteUpdatedAt = data.updated_at || "";
     state = normalizeState(data.data);
     localStorage.setItem(storeKey, JSON.stringify(state));
     remoteReady = true;
     renderSyncStatus();
-    render();
+    if (!initial) render();
+    return true;
   } catch {
     remoteReady = false;
     renderSyncStatus("No se pudo actualizar desde la nube.");
+    return false;
+  } finally {
+    remotePullInFlight = false;
   }
-}
-
-function subscribeRemoteState() {
-  if (!supabaseClient) return;
-  supabaseClient
-    .channel("signum-merch-ops-state")
-    .on(
-      "postgres_changes",
-      { event: "*", schema: "public", table: "app_state", filter: `id=eq.${remoteStateId}` },
-      (payload) => {
-        if (!payload.new?.data) return;
-        remoteUpdatedAt = payload.new.updated_at || remoteUpdatedAt;
-        state = normalizeState(payload.new.data);
-        localStorage.setItem(storeKey, JSON.stringify(state));
-        remoteReady = true;
-        renderSyncStatus();
-        render();
-      }
-    )
-    .subscribe();
 }
 
 function renderSyncStatus(extraCopy = "") {
@@ -774,6 +838,7 @@ function renderLoginUsers() {
 }
 
 function render() {
+  if (supabaseSettings.url && !cloudGateReady) { syncCloudGate(); return; }
   renderLoginUsers();
   const loggedUser = state.users.find((user) => user.id === activeUserId && user.active);
   if (!loggedUser) {
