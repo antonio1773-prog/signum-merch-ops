@@ -11,18 +11,6 @@
     <link rel="stylesheet" href="./styles.css?v=signum-theme-27" />
   </head>
   <body>
-    <section class="login-screen is-hidden" id="cloudLoginScreen">
-      <form class="login-card" id="cloudLoginForm">
-        <div class="brand"><img class="brand-symbol" src="./signum-logo-icon-crop.png" alt="" />
-          <div><strong>SIGNUM</strong><span>Acceso privado</span></div>
-        </div>
-        <label class="field"><span>Correo habilitado</span>
-          <input type="email" name="email" autocomplete="email" required />
-        </label>
-        <p class="login-error" id="cloudLoginError" role="status" aria-live="polite"></p>
-        <button class="primary-button full" type="submit">Enviarme un enlace de acceso</button>
-      </form>
-    </section>
     <section class="login-screen" id="loginScreen">
       <form class="login-card" id="loginForm">
         <div class="brand">
@@ -69,8 +57,6 @@
 
           <button class="ghost-button dark" id="logoutButton" type="button">Cerrar sesion</button>
         </div>
-
-        <button class="ghost-button dark" id="cloudLogoutButton" type="button">Cerrar acceso privado</button>
 
         <div class="sync-card" id="syncCard">
           <span class="pulse"></span>
@@ -906,6 +892,6 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="./supabase-config.js"></script>
     <script src="./pricing-engine.js"></script>
-    <script src="./app.js?v=signum-ops-50-private"></script>
+    <script src="./app.js?v=signum-ops-49"></script>
   </body>
 </html>

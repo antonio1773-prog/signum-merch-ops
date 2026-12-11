@@ -13,7 +13,7 @@ Sistema web interno para operar pedidos de merchandising de Signum.
 - Flujo operativo con aprobacion de planeamiento, sena del 50%, derivacion a taller o fabrica y fecha de entrega.
 - Agenda de produccion e indicadores.
 
-## Roles demo (no habilitan el acceso a la nube)
+## Accesos demo
 
 - Direccion: `direccion` / `admin`
 - Vendedor: `mica` / `1234`
@@ -29,4 +29,4 @@ Abrir `index.html` en el navegador o servir la carpeta con cualquier servidor es
 
 ## Nota
 
-Con Supabase configurado, la sincronización requiere una sesión del dueño y políticas privadas en la base. Los roles demo solo organizan vistas dentro de la app. Ver [configuración privada](CONFIGURAR-SUPABASE.md).
+Esta version es un prototipo frontend con datos guardados en el navegador. Para produccion hace falta backend, base de datos, autenticacion real y almacenamiento de imagenes.
